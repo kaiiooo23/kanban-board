@@ -1,14 +1,7 @@
 import { create } from 'zustand';
-import { Task, TaskPriority, TaskStatus } from '@/types/task';
+import type { Task, TaskPriority, TaskStatus, UpdateTaskPayload } from '@/types/task';
 
-interface CreateTaskPayload {
-  title: string;
-  description?: string;
-  status?: TaskStatus;
-  priority?: TaskPriority;
-}
-
-type UpdateTaskPayload = Partial<Omit<Task, 'id'>>;
+type CreateTaskPayload = Pick<Task, 'title'> & Partial<Omit<Task, 'id' | 'title'>>;
 
 interface KanbanState {
   tasks: Task[];
@@ -21,21 +14,74 @@ interface KanbanState {
   deleteTask: (id: string) => Promise<void>;
 }
 
+const STORAGE_KEY = 'ruang-kanban-tasks-v3';
+const statuses: TaskStatus[] = ['todo', 'in-progress', 'done'];
+const priorities: TaskPriority[] = ['low', 'medium', 'high'];
+
+function isTask(value: unknown): value is Task {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const task = value as Partial<Task>;
+  return (
+    typeof task.id === 'string' &&
+    typeof task.title === 'string' &&
+    typeof task.description === 'string' &&
+    statuses.includes(task.status as TaskStatus) &&
+    priorities.includes(task.priority as TaskPriority)
+  );
+}
+
+async function responseError(response: Response) {
+  const body: unknown = await response.json().catch(() => null);
+  if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') {
+    return body.error;
+  }
+  return `HTTP Error: ${response.status}`;
+}
+
+async function getTasks(response: Response): Promise<Task[]> {
+  if (!response.ok) throw new Error(await responseError(response));
+  const result: { data?: unknown } = await response.json();
+  if (!Array.isArray(result.data) || !result.data.every(isTask)) {
+    throw new Error('Format respons tugas tidak valid');
+  }
+  return result.data;
+}
+
+async function getTask(response: Response): Promise<Task> {
+  if (!response.ok) throw new Error(await responseError(response));
+  const result: { data?: unknown } = await response.json();
+  if (!isTask(result.data)) throw new Error('Format respons tugas tidak valid');
+  return result.data;
+}
+
 export const useKanbanStore = create<KanbanState>((set, get) => ({
   tasks: [],
   isLoading: false,
   error: null,
 
-  // 1. GET /api/tasks (HTTP 200)
   fetchTasks: async () => {
     set({ isLoading: true, error: null });
     try {
-      const response = await fetch('/api/tasks');
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status}`);
+      const legacySnapshot = window.localStorage.getItem(STORAGE_KEY);
+      let response: Response;
+
+      if (legacySnapshot !== null) {
+        const legacyTasks: unknown = JSON.parse(legacySnapshot);
+        if (!Array.isArray(legacyTasks) || !legacyTasks.every(isTask)) {
+          throw new Error('Data tugas tersimpan tidak memiliki format yang valid.');
+        }
+        response = await fetch('/api/tasks/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ data: legacyTasks }),
+        });
+      } else {
+        response = await fetch('/api/tasks');
       }
-      const result: { data: Task[] } = await response.json();
-      set({ tasks: result.data, isLoading: false });
+
+      const tasks = await getTasks(response);
+      if (legacySnapshot !== null) window.localStorage.removeItem(STORAGE_KEY);
+      set({ tasks, isLoading: false, error: null });
     } catch (err) {
       set({
         error: err instanceof Error ? err.message : 'Gagal memuat data tugas',
@@ -44,7 +90,6 @@ export const useKanbanStore = create<KanbanState>((set, get) => ({
     }
   },
 
-  // 2. POST /api/tasks (HTTP 201)
   addTask: async (payload) => {
     set({ error: null });
     try {
@@ -53,19 +98,13 @@ export const useKanbanStore = create<KanbanState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status}`);
-      }
-      const result: { data: Task } = await response.json();
-      set({ tasks: [...get().tasks, result.data] });
+      const task = await getTask(response);
+      set({ tasks: [...get().tasks, task], error: null });
     } catch (err) {
-      set({
-        error: err instanceof Error ? err.message : 'Gagal menambah tugas',
-      });
+      set({ error: err instanceof Error ? err.message : 'Gagal menambah tugas' });
     }
   },
 
-  // 3. PATCH /api/tasks/:id (HTTP 200 - untuk edit isi maupun pindah kolom status)
   updateTask: async (id, payload) => {
     set({ error: null });
     try {
@@ -74,37 +113,21 @@ export const useKanbanStore = create<KanbanState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status}`);
-      }
-      const result: { data: Task } = await response.json();
-      set({
-        tasks: get().tasks.map((task) => (task.id === id ? result.data : task)),
-      });
+      const task = await getTask(response);
+      set({ tasks: get().tasks.map((current) => current.id === id ? task : current), error: null });
     } catch (err) {
-      set({
-        error: err instanceof Error ? err.message : 'Gagal memperbarui tugas',
-      });
+      set({ error: err instanceof Error ? err.message : 'Gagal memperbarui tugas' });
     }
   },
 
-  // 4. DELETE /api/tasks/:id (HTTP 200)
   deleteTask: async (id) => {
     set({ error: null });
     try {
-      const response = await fetch(`/api/tasks/${id}`, {
-        method: 'DELETE',
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status}`);
-      }
-      set({
-        tasks: get().tasks.filter((task) => task.id !== id),
-      });
+      const response = await fetch(`/api/tasks/${id}`, { method: 'DELETE' });
+      if (!response.ok) throw new Error(await responseError(response));
+      set({ tasks: get().tasks.filter((task) => task.id !== id), error: null });
     } catch (err) {
-      set({
-        error: err instanceof Error ? err.message : 'Gagal menghapus tugas',
-      });
+      set({ error: err instanceof Error ? err.message : 'Gagal menghapus tugas' });
     }
   },
 }));

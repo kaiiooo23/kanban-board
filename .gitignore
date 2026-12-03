@@ -39,3 +39,11 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# AI / coding agent & analysis folders
+.agents/
+.archify/
+.codex/
+.impeccable/
+.opencode/
+.superpowers/
