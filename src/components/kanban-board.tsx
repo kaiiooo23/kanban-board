@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import type { DragEvent, FormEvent } from "react";
+import type { DragEvent } from "react";
+import { zodResolver } from "@hookform/resolvers/zod";
+import { useForm } from "react-hook-form";
 import {
   ArrowDownUp,
   Bell,
@@ -13,6 +15,7 @@ import {
   Clock3,
   Command,
   ListTodo,
+  LogOut,
   Menu,
   MessageSquare,
   Plus,
@@ -23,6 +26,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import AuthScreen from "@/components/auth-screen";
 import {
   Dialog,
   DialogContent,
@@ -32,14 +36,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { dropTaskIntoColumn, handleTaskDragOver } from "@/components/kanban-drag-drop";
-import type { Task, TaskPriority, TaskStatus } from "@/types/task";
+import { authClient } from "@/lib/auth-client";
+import { taskFormSchema } from "@/types/task";
+import type { Task, TaskFormValues, TaskPriority, TaskStatus } from "@/types/task";
 import { useKanbanStore } from "@/store/useKanbanStore";
-
-type TaskDraft = Pick<Task, "title" | "description" | "status" | "priority"> & {
-  assignee: string;
-  dueDate: string;
-  label: string;
-};
 
 const columns: { id: TaskStatus; title: string; tone: string }[] = [
   { id: "todo", title: "Belum dikerjakan", tone: "todo" },
@@ -55,7 +55,7 @@ const priorityLabels: Record<TaskPriority, string> = {
 
 const teamMembers = ["Akbar", "Husein", "Yoga"];
 
-const emptyDraft: TaskDraft = {
+const emptyDraft: TaskFormValues = {
   title: "",
   description: "",
   status: "todo",
@@ -87,15 +87,66 @@ function initials(name?: string) {
 }
 
 export default function KanbanBoard() {
+  const session = authClient.useSession();
+
+  if (session.isPending) {
+    return (
+      <main className="route-loading auth-loading" role="status">
+        <span className="brand-mark" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+          <span />
+        </span>
+        <p>Memeriksa sesi...</p>
+      </main>
+    );
+  }
+
+  if (!session.data) {
+    return (
+      <AuthScreen
+        onAuthenticated={session.refetch}
+        sessionError={session.error
+          ? session.error.message || "Layanan autentikasi tidak tersedia. Periksa konfigurasi server."
+          : undefined}
+      />
+    );
+  }
+
+  return (
+    <KanbanWorkspace
+      key={session.data.user.id}
+      onSessionRefresh={session.refetch}
+      user={session.data.user}
+    />
+  );
+}
+
+function KanbanWorkspace({
+  user,
+  onSessionRefresh,
+}: {
+  user: { id: string; name: string; email: string };
+  onSessionRefresh: () => Promise<void>;
+}) {
   const {
-    tasks,
-    isLoading,
-    error,
+    tasks: storedTasks,
+    taskOwnerId,
+    isLoading: isStoreLoading,
+    error: storeError,
+    clearTasks,
     fetchTasks,
     addTask,
     updateTask,
     deleteTask,
   } = useKanbanStore();
+  const tasks = useMemo(
+    () => taskOwnerId === user.id ? storedTasks : [],
+    [storedTasks, taskOwnerId, user.id],
+  );
+  const isLoading = isStoreLoading || taskOwnerId !== user.id;
+  const error = taskOwnerId === user.id ? storeError : null;
   const [search, setSearch] = useState("");
   const [priorityFilter, setPriorityFilter] = useState("all");
   const [assigneeFilter, setAssigneeFilter] = useState("all");
@@ -105,8 +156,12 @@ export default function KanbanBoard() {
   const [dragAnnouncement, setDragAnnouncement] = useState("");
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
-  const [draft, setDraft] = useState<TaskDraft>(emptyDraft);
   const [formError, setFormError] = useState("");
+  const [authError, setAuthError] = useState("");
+  const form = useForm<TaskFormValues>({
+    resolver: zodResolver(taskFormSchema),
+    defaultValues: emptyDraft,
+  });
 
   useEffect(() => {
     const shell = document.querySelector<HTMLElement>(".app-shell");
@@ -139,8 +194,8 @@ export default function KanbanBoard() {
   }, []);
 
   useEffect(() => {
-    void fetchTasks();
-  }, [fetchTasks]);
+    void fetchTasks(user.id);
+  }, [fetchTasks, user.id]);
 
   const visibleTasks = useMemo(() => {
     const query = search.trim().toLocaleLowerCase("id");
@@ -169,14 +224,14 @@ export default function KanbanBoard() {
 
   function openCreateDialog(status: TaskStatus = "todo") {
     setEditingTask(null);
-    setDraft({ ...emptyDraft, status });
+    form.reset({ ...emptyDraft, status });
     setFormError("");
     setIsDialogOpen(true);
   }
 
   function openEditDialog(task: Task) {
     setEditingTask(task);
-    setDraft({
+    form.reset({
       title: task.title,
       description: task.description,
       status: task.status,
@@ -189,31 +244,23 @@ export default function KanbanBoard() {
     setIsDialogOpen(true);
   }
 
-  async function saveTask(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const title = draft.title.trim();
-    if (!title) {
-      setFormError("Tambahkan judul agar tugas mudah ditemukan.");
-      return;
-    }
-
+  async function saveTask(values: TaskFormValues) {
+    setFormError("");
+    const taskInput = {
+      ...values,
+      assignee: values.assignee || undefined,
+      dueDate: values.dueDate || undefined,
+      label: values.label || undefined,
+    };
     if (editingTask) {
       await updateTask(editingTask.id, {
-        ...draft,
-        title,
-        assignee: draft.assignee || null,
-        dueDate: draft.dueDate || null,
-        label: draft.label.trim() || null,
+        ...taskInput,
+        assignee: taskInput.assignee ?? null,
+        dueDate: taskInput.dueDate ?? null,
+        label: taskInput.label ?? null,
       });
     } else {
-      await addTask({
-        ...draft,
-        title,
-        description: draft.description.trim(),
-        assignee: draft.assignee || undefined,
-        dueDate: draft.dueDate || undefined,
-        label: draft.label.trim() || undefined,
-      });
+      await addTask(taskInput);
     }
 
     const saveError = useKanbanStore.getState().error;
@@ -222,6 +269,21 @@ export default function KanbanBoard() {
       return;
     }
     setIsDialogOpen(false);
+  }
+
+  async function signOut() {
+    setAuthError("");
+    try {
+      const result = await authClient.signOut();
+      if (result.error) {
+        setAuthError(result.error.message ?? "Gagal keluar dari akun.");
+        return;
+      }
+      clearTasks();
+      await onSessionRefresh();
+    } catch (signOutError) {
+      setAuthError(signOutError instanceof Error ? signOutError.message : "Gagal keluar dari akun.");
+    }
   }
 
   async function moveTask(taskId: string, status: TaskStatus) {
@@ -362,6 +424,15 @@ export default function KanbanBoard() {
                 </span>
               ))}
             </div>
+            <button
+              aria-label={`Keluar dari akun ${user.email}`}
+              className="account-button"
+              onClick={() => void signOut()}
+              type="button"
+            >
+              <span>{user.name || user.email}</span>
+              <LogOut size={15} />
+            </button>
           </div>
         </header>
 
@@ -372,8 +443,8 @@ export default function KanbanBoard() {
                 <span className="eyebrow-indicator" />
                 SPRINT AKTIF • 3 ANGGOTA
               </div>
-              <h1>Papan Tugas Tim</h1>
-              <p>Kelola progres sprint bersama Akbar, Husein, dan Yoga.</p>
+              <h1>Papan tugas</h1>
+              <p>Kelola progres sprint di ruang kerja akun Anda.</p>
             </div>
             <button
               className="button-primary"
@@ -418,11 +489,12 @@ export default function KanbanBoard() {
           {error && (
             <p className="storage-notice" role="alert">
               Sinkronisasi gagal: {error}{" "}
-              <button onClick={() => void fetchTasks()} type="button">
+              <button onClick={() => void fetchTasks(user.id)} type="button">
                 Coba lagi
               </button>
             </p>
           )}
+          {authError && <p className="storage-notice" role="alert">{authError}</p>}
 
           <section className="board-section" id="board">
             <div className="board-heading">
@@ -453,7 +525,7 @@ export default function KanbanBoard() {
             </div>
 
             <div className="board-toolbar">
-              <div className="board-tabs" aria-label="Papan bersama semua anggota">
+              <div className="board-tabs" aria-label="Tugas di ruang kerja akun ini">
                 <span className="board-tab board-tab-active">Semua tugas</span>
               </div>
               <div className="board-tools">
@@ -499,9 +571,6 @@ export default function KanbanBoard() {
               {dragAnnouncement}
             </p>
 
-            {isLoading && tasks.length === 0 && (
-              <p className="empty-column" role="status">Memuat tugas...</p>
-            )}
             <div className="kanban-columns">
               {columns.map((column) => {
                 const columnTasks = visibleTasks.filter(
@@ -540,7 +609,20 @@ export default function KanbanBoard() {
                       </button>
                     </div>
                     <div className="task-list">
-                      {columnTasks.map((task) => (
+                      {isLoading && tasks.length === 0 ? (
+                        <div aria-label="Memuat tugas" className="task-skeleton-list" role="status">
+                          <article className="task-skeleton">
+                            <span />
+                            <span />
+                            <span />
+                          </article>
+                          <article className="task-skeleton">
+                            <span />
+                            <span />
+                            <span />
+                          </article>
+                        </div>
+                      ) : columnTasks.map((task) => (
                         <article
                           className={`task-card${draggedTaskId === task.id ? " is-dragging" : ""}`}
                           draggable
@@ -585,16 +667,6 @@ export default function KanbanBoard() {
                               <span className="task-assignee-person">
                                 <span
                                   className="avatar task-assignee"
-                                  style={{
-                                    background: task.assignee === "Yoga"
-                                      ? "#3478b8"
-                                      : task.assignee === "Husein"
-                                        ? "#c17b35"
-                                        : task.assignee
-                                          ? "#5142c4"
-                                          : "#777d8b",
-                                    color: "#fff",
-                                  }}
                                   title={task.assignee ? `Ditugaskan ke ${task.assignee}` : "Belum ditugaskan"}
                                 >
                                   {initials(task.assignee)}
@@ -692,42 +764,40 @@ export default function KanbanBoard() {
               <X size={18} />
             </button>
           </DialogHeader>
-          <form className="task-form" onSubmit={saveTask}>
+          <form className="task-form" onSubmit={form.handleSubmit(saveTask)}>
             <label className="form-field">
               <span>Nama tugas <b>*</b></span>
               <input
                 autoFocus
                 maxLength={100}
-                onChange={(event) =>
-                  setDraft((current) => ({ ...current, title: event.target.value }))
-                }
                 placeholder="Contoh: Rancang halaman utama"
-                value={draft.title}
+                aria-invalid={Boolean(form.formState.errors.title)}
+                aria-describedby={form.formState.errors.title ? "task-title-error" : undefined}
+                {...form.register("title")}
               />
+              {form.formState.errors.title && (
+                <small className="form-field-error" id="task-title-error">
+                  {form.formState.errors.title.message}
+                </small>
+              )}
             </label>
             <label className="form-field">
               <span>Deskripsi <small>Opsional</small></span>
               <textarea
-                onChange={(event) =>
-                  setDraft((current) => ({ ...current, description: event.target.value }))
-                }
+                maxLength={2000}
                 placeholder="Jelaskan apa yang perlu dikerjakan..."
                 rows={3}
-                value={draft.description}
+                aria-invalid={Boolean(form.formState.errors.description)}
+                {...form.register("description")}
               />
+              {form.formState.errors.description && (
+                <small className="form-field-error">{form.formState.errors.description.message}</small>
+              )}
             </label>
             <div className="form-field-row">
               <label className="form-field">
                 <span>Status</span>
-                <select
-                  onChange={(event) =>
-                    setDraft((current) => ({
-                      ...current,
-                      status: event.target.value as TaskStatus,
-                    }))
-                  }
-                  value={draft.status}
-                >
+                <select {...form.register("status")}>
                   {columns.map((column) => (
                     <option key={column.id} value={column.id}>{column.title}</option>
                   ))}
@@ -735,15 +805,7 @@ export default function KanbanBoard() {
               </label>
               <label className="form-field">
                 <span>Prioritas</span>
-                <select
-                  onChange={(event) =>
-                    setDraft((current) => ({
-                      ...current,
-                      priority: event.target.value as TaskPriority,
-                    }))
-                  }
-                  value={draft.priority}
-                >
+                <select {...form.register("priority")}>
                   <option value="low">Rendah</option>
                   <option value="medium">Sedang</option>
                   <option value="high">Tinggi</option>
@@ -752,12 +814,7 @@ export default function KanbanBoard() {
             </div>
             <label className="form-field">
               <span>Penanggung jawab <small>Opsional</small></span>
-              <select
-                onChange={(event) =>
-                  setDraft((current) => ({ ...current, assignee: event.target.value }))
-                }
-                value={draft.assignee}
-              >
+              <select {...form.register("assignee")}>
                 <option value="">Belum ditugaskan</option>
                 {teamMembers.map((member) => (
                   <option key={member} value={member}>{member}</option>
@@ -769,22 +826,24 @@ export default function KanbanBoard() {
                 <span>Label <small>Opsional</small></span>
                 <input
                   maxLength={30}
-                  onChange={(event) =>
-                    setDraft((current) => ({ ...current, label: event.target.value }))
-                  }
                   placeholder="Desain, riset, produk..."
-                  value={draft.label}
+                  aria-invalid={Boolean(form.formState.errors.label)}
+                  {...form.register("label")}
                 />
+                {form.formState.errors.label && (
+                  <small className="form-field-error">{form.formState.errors.label.message}</small>
+                )}
               </label>
               <label className="form-field">
                 <span>Tenggat waktu</span>
                 <input
-                  onChange={(event) =>
-                    setDraft((current) => ({ ...current, dueDate: event.target.value }))
-                  }
                   type="date"
-                  value={draft.dueDate}
+                  aria-invalid={Boolean(form.formState.errors.dueDate)}
+                  {...form.register("dueDate")}
                 />
+                {form.formState.errors.dueDate && (
+                  <small className="form-field-error">{form.formState.errors.dueDate.message}</small>
+                )}
               </label>
             </div>
             {formError && <p className="form-error" role="alert">{formError}</p>}
@@ -806,9 +865,17 @@ export default function KanbanBoard() {
               >
                 Batal
               </button>
-              <button className="button-primary button-dialog-save" type="submit">
+              <button
+                className="button-primary button-dialog-save"
+                disabled={form.formState.isSubmitting}
+                type="submit"
+              >
                 <Plus size={16} />
-                {editingTask ? "Simpan perubahan" : "Buat tugas"}
+                {form.formState.isSubmitting
+                  ? "Menyimpan..."
+                  : editingTask
+                    ? "Simpan perubahan"
+                    : "Buat tugas"}
               </button>
             </DialogFooter>
           </form>

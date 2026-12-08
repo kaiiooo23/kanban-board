@@ -1,33 +1,24 @@
 import { create } from 'zustand';
-import type { Task, TaskPriority, TaskStatus, UpdateTaskPayload } from '@/types/task';
-
-type CreateTaskPayload = Pick<Task, 'title'> & Partial<Omit<Task, 'id' | 'title'>>;
+import { taskSchema } from '@/types/task';
+import type { CreateTaskInput, Task, UpdateTaskPayload } from '@/types/task';
 
 interface KanbanState {
   tasks: Task[];
+  taskOwnerId: string | null;
   isLoading: boolean;
   error: string | null;
 
-  fetchTasks: () => Promise<void>;
-  addTask: (payload: CreateTaskPayload) => Promise<void>;
+  clearTasks: () => void;
+  fetchTasks: (userId: string) => Promise<void>;
+  addTask: (payload: CreateTaskInput) => Promise<void>;
   updateTask: (id: string, payload: UpdateTaskPayload) => Promise<void>;
   deleteTask: (id: string) => Promise<void>;
 }
 
 const STORAGE_KEY = 'ruang-kanban-tasks-v3';
-const statuses: TaskStatus[] = ['todo', 'in-progress', 'done'];
-const priorities: TaskPriority[] = ['low', 'medium', 'high'];
 
 function isTask(value: unknown): value is Task {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const task = value as Partial<Task>;
-  return (
-    typeof task.id === 'string' &&
-    typeof task.title === 'string' &&
-    typeof task.description === 'string' &&
-    statuses.includes(task.status as TaskStatus) &&
-    priorities.includes(task.priority as TaskPriority)
-  );
+  return taskSchema.safeParse(value).success;
 }
 
 async function responseError(response: Response) {
@@ -40,27 +31,46 @@ async function responseError(response: Response) {
 
 async function getTasks(response: Response): Promise<Task[]> {
   if (!response.ok) throw new Error(await responseError(response));
-  const result: { data?: unknown } = await response.json();
-  if (!Array.isArray(result.data) || !result.data.every(isTask)) {
+  const result: unknown = await response.json();
+  if (!result || typeof result !== 'object' || !('data' in result) || !Array.isArray(result.data)) {
     throw new Error('Format respons tugas tidak valid');
   }
-  return result.data;
+  const tasks = result.data.map((task) => taskSchema.safeParse(task));
+  if (tasks.some((task) => !task.success)) throw new Error('Format respons tugas tidak valid');
+  const parsedTasks: Task[] = [];
+  for (const task of tasks) {
+    if (!task.success) throw new Error('Format respons tugas tidak valid');
+    parsedTasks.push(task.data);
+  }
+  return parsedTasks;
 }
 
 async function getTask(response: Response): Promise<Task> {
   if (!response.ok) throw new Error(await responseError(response));
-  const result: { data?: unknown } = await response.json();
-  if (!isTask(result.data)) throw new Error('Format respons tugas tidak valid');
-  return result.data;
+  const result: unknown = await response.json();
+  if (!result || typeof result !== 'object' || !('data' in result)) {
+    throw new Error('Format respons tugas tidak valid');
+  }
+  const task = taskSchema.safeParse(result.data);
+  if (!task.success) throw new Error('Format respons tugas tidak valid');
+  return task.data;
 }
 
 export const useKanbanStore = create<KanbanState>((set, get) => ({
   tasks: [],
+  taskOwnerId: null,
   isLoading: false,
   error: null,
 
-  fetchTasks: async () => {
-    set({ isLoading: true, error: null });
+  clearTasks: () => set({ tasks: [], taskOwnerId: null, isLoading: false, error: null }),
+
+  fetchTasks: async (userId) => {
+    set((state) => ({
+      tasks: state.taskOwnerId === userId ? state.tasks : [],
+      taskOwnerId: userId,
+      isLoading: true,
+      error: null,
+    }));
     try {
       const legacySnapshot = window.localStorage.getItem(STORAGE_KEY);
       let response: Response;
